@@ -9,8 +9,9 @@
 #   0 ok   1 usage   2 not a VIDEO_TS   3 incomplete/still copying
 #   4 CSS-encrypted   5 all rip methods failed   6 output exists (use --force)
 #   7 nothing on the disc met --minlength
+#   8 finished but some titles could not be recovered
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 
 set -u
 set -o pipefail
@@ -153,21 +154,184 @@ PY
 
 # --------------------------------------------------------------- rip: makemkv
 
+MAKEMKV_FAILED=0
+MAKEMKV_FAIL_TITLES=""
+MAKEMKV_FAIL_REASON=""
 rip_makemkv() {
-  local root="$1" dest="$2" rc produced
+  local root="$1" dest="$2" produced tmp
   [ -x "$MAKEMKVCON" ] || { say "makemkvcon not found at $MAKEMKVCON"; return 1; }
   say "trying MakeMKV..."
+  MAKEMKV_FAILED=0
+  tmp="$(mktemp -t videots2mkv.mmk)"
   "$MAKEMKVCON" -r --noscan --cache=512 --minlength="$MINLENGTH" \
       --progress=-same mkv "file:$root" all "$dest" 2>&1 \
     | while IFS= read -r line; do
+        printf '%s\n' "$line" >> "$tmp"
         [ -n "$LOG" ] && printf '%s\n' "$line" >> "$LOG"
         [ "$VERBOSE" = 1 ] && printf '%s\n' "$line" >&2
       done
-  # makemkvcon exits 0 even when it bails, so judge it by what landed on disk
+
+  # MakeMKV can fail on individual titles and still exit 0 having written the
+  # rest — its own summary line is the only place that failure is recorded.
+  # Missing the big feature while 14 extras succeed looks exactly like success
+  # if you only count files on disk.
+  MAKEMKV_FAILED="$(sed -n 's/^MSG:50[0-9]*,[^"]*"[0-9]* titles saved, \([0-9]*\) failed".*/\1/p' \
+                    "$tmp" 2>/dev/null | tail -1)"
+  case "$MAKEMKV_FAILED" in ''|*[!0-9]*) MAKEMKV_FAILED=0 ;; esac
+  # Keep the detail so the summary can say which titles died and why, rather
+  # than making the user go log-diving.
+  MAKEMKV_FAIL_TITLES="$(sed -n 's/^MSG:5003,[^"]*"\(Failed to save title [^"]*\)".*/\1/p' "$tmp" 2>/dev/null)"
+  MAKEMKV_FAIL_REASON="$(sed -n 's/^MSG:1002,[^"]*"LIBMKV_TRACE: \(Exception:[^"]*\)".*/\1/p' "$tmp" 2>/dev/null | tail -1)"
+  rm -f "$tmp"
+
   produced=$(find "$dest" -maxdepth 1 -name '*.mkv' -size +1M 2>/dev/null | wc -l | tr -d ' ')
-  [ "$produced" -gt 0 ] && return 0
-  say "MakeMKV produced nothing usable"
-  return 1
+  if [ "$produced" -eq 0 ]; then
+    say "MakeMKV produced nothing usable"
+    return 1
+  fi
+  [ "$MAKEMKV_FAILED" -gt 0 ] && return 8      # partial: caller fills the gaps
+  return 0
+}
+
+# Durations, in whole seconds, of the MKVs already produced.
+produced_durations() {
+  local dest="$1" f d
+  for f in "$dest"/*.mkv; do
+    [ -f "$f" ] || continue
+    d="$("$FFPROBE" -v error -show_entries format=duration -of csv=p=0 "$f" 2>/dev/null)"
+    case "$d" in ''|N/A) continue ;; esac
+    awk -v x="$d" 'BEGIN{printf "%.0f\n", x}'
+  done
+}
+
+# MakeMKV dropped some titles. Rip any titleset long enough to matter that is
+# not already represented in the output, so nothing is silently lost.
+fill_gaps() {
+  local vts="$1" dest="$2" name="$3" made=0 sets ts secs covered
+  sets="$(ls "$vts" 2>/dev/null | sed -n 's/^VTS_\([0-9][0-9]\)_[1-9]\.VOB$/\1/p' | sort -u)"
+  for ts in $sets; do
+    secs="$(titleset_seconds "$vts" "$ts")"
+    [ "$secs" -lt "$MINLENGTH" ] && continue
+    covered=0
+    while IFS= read -r have; do
+      [ -n "$have" ] || continue
+      # within 2% counts as the same content
+      awk -v a="$secs" -v b="$have" 'BEGIN{d=a-b; if(d<0)d=-d; exit !(a>0 && d/a < 0.02)}' \
+        && { covered=1; break; }
+    done <<EOF
+$(produced_durations "$dest")
+EOF
+    [ "$covered" = 1 ] && continue
+    info "    MakeMKV missed titleset $ts (${secs}s) — remuxing it with ffmpeg"
+    local list=""
+    for v in "$vts"/VTS_${ts}_[1-9].VOB; do
+      [ -f "$v" ] || continue
+      [ -n "$list" ] && list="$list|"
+      list="$list$v"
+    done
+    local out="$dest/${name} - VTS_${ts}.mkv"
+    local -a smap=()
+    while IFS= read -r a; do [ -n "$a" ] && smap+=("$a"); done < <(build_stream_args "$vts" "$ts" "concat:$list")
+    if "$FFMPEG" -y -v error -fflags +genpts -probesize 200M -analyzeduration 200M \
+         -i "concat:$list" "${smap[@]}" -c copy \
+         -avoid_negative_ts make_zero -metadata title="$name" "$out" 2>>"${LOG:-/dev/null}"; then
+      made=$((made+1))
+    else
+      die "ffmpeg also failed on titleset $ts"
+      rm -f "$out"
+    fi
+  done
+  printf '%s\n' "$made"
+}
+
+# ------------------------------------------------------- stream ordering/tags
+
+# ffmpeg discovers VOB substreams in whatever order packets happen to appear,
+# so audio 0x81 can land ahead of 0x80 and a player then defaults to the wrong
+# language. The IFO is the disc's own index: it lists every audio and
+# subpicture stream in disc order, with language codes. Use it to emit maps in
+# disc order and tag each track.
+#
+# Prints one ffmpeg argument per line; falls back to plain ordered maps if the
+# IFO cannot be read.
+build_stream_args() {   # <vts> <titleset> <concat-url>
+  python3 - "$1" "$2" "$3" "$FFPROBE" <<'PYMAP'
+import json, os, subprocess, sys, struct
+
+vts, ts, url, ffprobe = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+def ifo_streams():
+    """[(kind, substream_id, lang)] straight out of the titleset IFO."""
+    for name in ("VTS_%s_0.IFO" % ts, "VTS_%s_0.BUP" % ts):
+        path = os.path.join(vts, name)
+        if not os.path.exists(path):
+            continue
+        try:
+            d = open(path, "rb").read()
+            if len(d) < 0x300:
+                continue
+            out = []
+            na = struct.unpack(">H", d[0x202:0x204])[0]
+            for i in range(min(na, 8)):
+                a = d[0x204 + i*8: 0x20C + i*8]
+                coding = (a[0] >> 5) & 0x07
+                lang = a[2:4].decode("latin-1") if ((a[0] >> 2) & 0x03) == 1 else None
+                base = {0: 0x80, 2: 0xC0, 3: 0xC0, 4: 0xA0, 6: 0x88}.get(coding, 0x80)
+                out.append(("audio", base + i, lang))
+            ns = struct.unpack(">H", d[0x254:0x256])[0]
+            for i in range(min(ns, 32)):
+                sp = d[0x256 + i*6: 0x25C + i*6]
+                lang = sp[2:4].decode("latin-1") if (sp[0] & 0x03) == 1 else None
+                out.append(("subtitle", 0x20 + i, lang))
+            return out
+        except Exception:
+            continue
+    return []
+
+try:
+    probe = json.loads(subprocess.run(
+        [ffprobe, "-v", "error", "-probesize", "500M", "-analyzeduration", "500M",
+         "-show_entries", "stream=index,codec_type,id", "-of", "json", url],
+        capture_output=True, text=True, timeout=1800).stdout or "{}")
+except Exception:
+    probe = {}
+
+found = []
+for st in probe.get("streams", []):
+    kind = st.get("codec_type")
+    if kind not in ("video", "audio", "subtitle"):
+        continue
+    try:
+        sid = int(str(st.get("id", "0")), 16)
+    except ValueError:
+        sid = 0
+    found.append((kind, sid, st["index"]))
+
+if not found:
+    for a in ("-map", "0:v", "-map", "0:a", "-map", "0:s?"):
+        print(a)
+    raise SystemExit(0)
+
+lang_of = {}
+for k, i, l in ifo_streams():
+    if l:
+        lang_of[(k, i)] = l
+
+args = []
+for kind, order in (("video", "v"), ("audio", "a"), ("subtitle", "s")):
+    # disc order is substream-id order, which is what the IFO enumerates
+    streams = sorted([f for f in found if f[0] == kind], key=lambda f: f[1])
+    for n, (_, sid, idx) in enumerate(streams):
+        args += ["-map", "0:%d" % idx]
+        lang = lang_of.get((kind, sid))
+        if lang and lang.isalpha():
+            args += ["-metadata:s:%s:%d" % (order, n), "language=%s" % lang]
+    if streams:
+        args += ["-disposition:%s:0" % order, "default"]
+
+for a in args:
+    print(a)
+PYMAP
 }
 
 # ---------------------------------------------------------------- rip: ffmpeg
@@ -210,9 +374,11 @@ rip_ffmpeg() {
     local out="$dest/${name} - VTS_${ts}.mkv"
     say "  titleset $ts: ${secs}s -> $(basename "$out")"
     [ "$DRYRUN" = 1 ] && { made=$((made+1)); continue; }
+    local -a smap=()
+    while IFS= read -r a; do [ -n "$a" ] && smap+=("$a"); done < <(build_stream_args "$vts" "$ts" "concat:$list")
     if "$FFMPEG" -y -v error -fflags +genpts -probesize 200M -analyzeduration 200M \
          -i "concat:$list" \
-         -map 0:v -map 0:a "-map" "0:s?" -c copy \
+         "${smap[@]}" -c copy \
          -avoid_negative_ts make_zero \
          -metadata title="$name" "$out" 2>>"${LOG:-/dev/null}"; then
       made=$((made+1))
@@ -323,8 +489,30 @@ process() {
   mkdir -p "$stage" || { die "cannot create staging dir"; return 1; }
 
   rc=1
+  local recovered=0 partial=0
   if [ "$METHOD" = auto ] || [ "$METHOD" = makemkv ]; then
-    rip_makemkv "$root" "$stage" && rc=0
+    rip_makemkv "$root" "$stage"; rc=$?
+    if [ "$rc" = 8 ]; then
+      partial=1
+      # Report loudly. A silent partial success is how a feature film goes
+      # missing behind fourteen successful featurettes.
+      printf '\n' >&2
+      die "MakeMKV failed to save $MAKEMKV_FAILED title(s) from $name."
+      if [ -n "$MAKEMKV_FAIL_TITLES" ]; then
+        printf '%s\n' "$MAKEMKV_FAIL_TITLES" | while IFS= read -r l; do
+          [ -n "$l" ] && printf '         %s\n' "$l" >&2
+        done
+      fi
+      [ -n "$MAKEMKV_FAIL_REASON" ] && printf '         reason: %s\n' "$MAKEMKV_FAIL_REASON" >&2
+      if [ "$METHOD" = makemkv ]; then
+        printf '         --method makemkv was requested, so nothing will be recovered.\n' >&2
+        rc=0
+      else
+        printf '         Recovering the missing titles with ffmpeg.\n' >&2
+        recovered="$(fill_gaps "$vts" "$stage" "$name")"
+        rc=0
+      fi
+    fi
   fi
   if [ "$rc" != 0 ] && { [ "$METHOD" = auto ] || [ "$METHOD" = ffmpeg ]; }; then
     rip_ffmpeg "$vts" "$stage" "$name"; rc=$?
@@ -369,6 +557,27 @@ process() {
     info "    -> $finaldir/ (${#made[@]} titles)"
   fi
   rm -rf "$stage"
+
+  # Say plainly what happened, including anything that went wrong along the way.
+  if [ "$partial" = 1 ]; then
+    printf '\n' >&2
+    info "    SUMMARY for $name"
+    info "      MakeMKV failed on:      $MAKEMKV_FAILED title(s)"
+    [ -n "$MAKEMKV_FAIL_REASON" ] && info "      reported reason:        $MAKEMKV_FAIL_REASON"
+    info "      recovered with ffmpeg:  ${recovered:-0} titleset(s)"
+    info "      files written:          ${#made[@]}"
+    [ -n "$LOG" ] && info "      full transcript:        $LOG"
+    if [ "${recovered:-0}" = 0 ]; then
+      die "nothing was recovered — $MAKEMKV_FAILED title(s) from $name are MISSING.
+       Try: videots2mkv --method ffmpeg \"$root\""
+      notify "DVD rip incomplete" "$name: $MAKEMKV_FAILED title(s) missing"
+      return 8
+    fi
+    notify "DVD rip finished with warnings" \
+           "$name: MakeMKV failed on $MAKEMKV_FAILED, recovered $recovered with ffmpeg"
+    return 0
+  fi
+
   notify "DVD rip finished" "$name (${#made[@]} title(s))"
   return 0
 }

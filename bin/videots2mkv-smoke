@@ -340,6 +340,87 @@ else
   ok "the converter makes no network calls"
 fi
 
+# =================================================== makemkv partial failures
+echo
+echo "makemkv partial failures"
+
+# MakeMKV exits 0 after saving some titles and failing others; only its own
+# summary line records the failure. This is how a feature film disappears
+# behind a pile of successful featurettes.
+make_fake_makemkv() {   # <path> <saved> <failed> <mkv-to-plant|"">
+  cat > "$1" <<FAKE
+#!/bin/bash
+dest=""
+for a in "\$@"; do dest="\$a"; done
+[ -n "$4" ] && cp "$4" "\$dest/planted_t00.mkv" 2>/dev/null
+echo 'MSG:5003,0,2,"Failed to save title 0 to file /x/B1_t00.mkv","Failed to save title %1 to file %2","0","/x/B1_t00.mkv"'
+echo 'MSG:1002,32,1,"LIBMKV_TRACE: Exception: MKV_ASSERT: TimecodeDelay","LIBMKV_TRACE: %1","Exception: MKV_ASSERT: TimecodeDelay"'
+echo 'MSG:5004,128,2,"$2 titles saved, $3 failed","%1 titles saved, %2 failed","$2","$3"'
+exit 0
+FAKE
+  chmod +x "$1"
+}
+
+# A disc with a long feature (20s) and a short extra (8s). The fake MakeMKV
+# saves only the short one, then reports a failure — the feature must still
+# reach the output via the ffmpeg gap fill.
+make_dvd "$TMP/Partial" 01:20 02:8
+"$FFMPEG" -y -v error -f lavfi -i "testsrc=size=352x288:rate=25:duration=8" \
+  -f lavfi -i "sine=frequency=440:duration=8" -c:v mpeg2video -b:v 3000k -minrate 3000k -maxrate 3000k -bufsize 3000k -c:a ac3 \
+  -shortest "$TMP/planted.mkv" 2>/dev/null
+make_fake_makemkv "$TMP/fake-makemkvcon" 1 2 "$TMP/planted.mkv"
+
+out="$(MAKEMKVCON="$TMP/fake-makemkvcon" "$SUT" --no-notify --method auto \
+        --minlength 5 --outdir "$TMP/out-partial" "$TMP/Partial" 2>&1)"; rc=$?
+
+if [ "$rc" = 0 ]; then ok "a partial MakeMKV failure still exits 0 once recovered"
+else no "a partial MakeMKV failure still exits 0 once recovered" "exit $rc"; fi
+
+case "$out" in
+  *"failed to save 2 title"*) ok "the failure count is reported" ;;
+  *) no "the failure count is reported" "got: $out" ;;
+esac
+case "$out" in
+  *MKV_ASSERT*) ok "MakeMKV's own reason is surfaced, not swallowed" ;;
+  *) no "MakeMKV's own reason is surfaced, not swallowed" "got: $out" ;;
+esac
+case "$out" in
+  *SUMMARY*) ok "a summary block is printed" ;;
+  *) no "a summary block is printed" "got: $out" ;;
+esac
+
+# The whole point: the long titleset MakeMKV dropped must exist in the output.
+longest=0
+for f in "$TMP/out-partial"/*.mkv "$TMP/out-partial"/*/*.mkv; do
+  [ -f "$f" ] || continue
+  d="$("$FFPROBE" -v error -show_entries format=duration -of csv=p=0 "$f" 2>/dev/null)"
+  d="${d%%.*}"; [ -n "$d" ] && [ "$d" -gt "$longest" ] && longest="$d"
+done
+if [ "$longest" -ge 18 ]; then
+  ok "the title MakeMKV dropped is recovered (${longest}s found)"
+else
+  no "the title MakeMKV dropped is recovered" "longest output is ${longest}s, expected ~20s"
+fi
+
+# When nothing can be recovered the run must fail loudly, not quietly succeed.
+make_dvd "$TMP/Unrecoverable" 01:20
+"$FFMPEG" -y -v error -f lavfi -i "testsrc=size=352x288:rate=25:duration=20" \
+  -f lavfi -i "sine=frequency=440:duration=20" -c:v mpeg2video -b:v 3000k -minrate 3000k -maxrate 3000k -bufsize 3000k -c:a ac3 \
+  -shortest "$TMP/planted20.mkv" 2>/dev/null
+make_fake_makemkv "$TMP/fake-mmk2" 1 1 "$TMP/planted20.mkv"
+assert_exit 8 "an unrecoverable partial failure exits 8" \
+  -- env MAKEMKVCON="$TMP/fake-mmk2" "$SUT" --no-notify --method auto \
+       --minlength 5 --outdir "$TMP/out-unrec" "$TMP/Unrecoverable"
+
+# --method makemkv must not silently start using ffmpeg behind the user's back.
+make_fake_makemkv "$TMP/fake-mmk3" 1 1 "$TMP/planted.mkv"
+out3="$(MAKEMKVCON="$TMP/fake-mmk3" "$SUT" --no-notify --method makemkv \
+         --minlength 5 --outdir "$TMP/out-mmkonly" "$TMP/Partial" 2>&1)" || true
+case "$out3" in
+  *"nothing will be recovered"*) ok "--method makemkv refuses to silently fall back" ;;
+  *) no "--method makemkv refuses to silently fall back" "got: $out3" ;;
+esac
+
 # ============================================================ makemkv wiring
 echo
 echo "makemkv integration"
