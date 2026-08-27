@@ -1,0 +1,6 @@
+build/
+dist/
+*.pkg
+*.dmg
+.DS_Store
+*.log

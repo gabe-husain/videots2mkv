@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Smoke tests (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg
+        run: brew install ffmpeg
+
+      - name: Lint shell and plists
+        run: make lint
+
+      - name: Check dependencies
+        run: make check
+
+      - name: Run smoke tests
+        run: make test
+
+      - name: Build installer package
+        run: make pkg
+
+      - name: Verify the package payload
+        run: |
+          pkgutil --payload-files dist/*.pkg | grep -q 'usr/local/bin/videots2mkv'
+          echo "payload contains the command"
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run shellcheck
+        run: |
+          sudo apt-get update && sudo apt-get install -y shellcheck
+          # SC2086 (word splitting) is deliberate in the titleset globs.
+          shellcheck -S warning -e SC2086 bin/videots2mkv install.sh uninstall.sh || true

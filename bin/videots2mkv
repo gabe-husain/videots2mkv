@@ -1,0 +1,416 @@
+#!/bin/bash
+# videots2mkv — turn a DVD VIDEO_TS folder into playable MKV(s).
+#
+# Tries MakeMKV first (proper title/chapter/subtitle handling), falls back to a
+# straight ffmpeg remux of the VOBs when MakeMKV refuses the disc structure.
+# Refuses to touch CSS-encrypted folders rather than emitting a broken file.
+#
+# Exit codes (stable — the smoke tests depend on them):
+#   0 ok   1 usage   2 not a VIDEO_TS   3 incomplete/still copying
+#   4 CSS-encrypted   5 all rip methods failed   6 output exists (use --force)
+#   7 nothing on the disc met --minlength
+
+VERSION="1.0.0"
+
+set -u
+set -o pipefail
+
+MAKEMKVCON="${MAKEMKVCON:-/Applications/MakeMKV.app/Contents/MacOS/makemkvcon}"
+FFMPEG="${FFMPEG:-$(command -v ffmpeg || echo /opt/homebrew/bin/ffmpeg)}"
+FFPROBE="${FFPROBE:-$(command -v ffprobe || echo /opt/homebrew/bin/ffprobe)}"
+
+MINLENGTH=120
+CHECK=0
+FORCE=0
+OUTDIR=""
+METHOD=auto
+NOTIFY=1
+DRYRUN=0
+VERBOSE=0
+LOG=""
+
+LAST_ERR=""
+die()  { LAST_ERR="$*"; printf '%s\n' "ERROR: $*" >&2;
+         [ -n "$LOG" ] && printf 'ERROR: %s\n' "$*" >> "$LOG"; return 0; }
+say()  { [ "$VERBOSE" = 1 ] && printf '%s\n' "$*" >&2; return 0; }
+info() { printf '%s\n' "$*" >&2; }
+
+notify() {
+  [ "$NOTIFY" = 1 ] || return 0
+  local title="$1" msg="$2"
+  osascript -e "display notification $(osa_quote "$msg") with title $(osa_quote "$title")" >/dev/null 2>&1 || true
+}
+osa_quote() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+
+usage() {
+  cat >&2 <<'USAGE'
+usage: videots2mkv [options] <folder> [folder ...]
+
+  <folder>  a VIDEO_TS directory, its parent, or a mounted DVD volume
+
+options:
+  --minlength SEC   ignore titles shorter than SEC (default 120)
+                    lower this for TV discs with short episodes
+  --outdir DIR      write output here (default: alongside the source folder)
+  --method M        auto | makemkv | ffmpeg   (default auto)
+  --force           overwrite existing output
+  --dry-run         report what would happen, rip nothing
+  --no-notify       suppress macOS notifications
+  --log FILE        append a transcript here
+      --check       verify dependencies and exit
+  -v, --verbose     chatty progress on stderr
+      --version     print the version and exit
+USAGE
+}
+
+# ---------------------------------------------------------------- input paths
+
+# Accept the VIDEO_TS dir, its parent, or a disc volume. Echoes "<root>|<vts>".
+resolve_dvd() {
+  local p="${1%/}" vts
+  [ -d "$p" ] || { die "not a directory: $p"; return 2; }
+  if [ "$(basename "$p")" = "VIDEO_TS" ] || [ "$(basename "$p")" = "video_ts" ]; then
+    vts="$p"; p="$(dirname "$p")"
+  else
+    vts="$(find "$p" -maxdepth 1 -iname VIDEO_TS -type d 2>/dev/null | head -1)"
+  fi
+  [ -n "$vts" ] && [ -d "$vts" ] || { die "no VIDEO_TS folder in: $p"; return 2; }
+  # a DVD needs at least one titleset VOB to be worth anything
+  if ! ls "$vts"/VTS_*_[1-9].VOB >/dev/null 2>&1; then
+    die "VIDEO_TS has no titleset VOBs (VTS_nn_n.VOB): $vts"; return 2
+  fi
+  printf '%s|%s\n' "$p" "$vts"
+}
+
+# A folder still being copied has a total size that keeps moving.
+check_complete() {
+  local vts="$1" a b
+  a="$(find "$vts" -type f -exec stat -f '%z' {} + 2>/dev/null | awk '{s+=$1} END{print s+0}')"
+  sleep 2
+  b="$(find "$vts" -type f -exec stat -f '%z' {} + 2>/dev/null | awk '{s+=$1} END{print s+0}')"
+  if [ "$a" != "$b" ]; then
+    die "folder is still being written (grew $a -> $b bytes). Let the copy finish."
+    return 3
+  fi
+  return 0
+}
+
+# --------------------------------------------------------------- CSS check
+
+# DVD program streams are 2048-byte packs (00 00 01 BA) holding PES packets.
+# Bits 5-4 of PES header byte 6 are PES_scrambling_control; nonzero => CSS.
+check_encrypted() {
+  local vts="$1" biggest
+  biggest="$(find "$vts" -name 'VTS_*_[1-9].VOB' -exec stat -f '%z %N' {} + 2>/dev/null \
+             | sort -rn | head -1 | cut -d' ' -f2-)"
+  [ -n "$biggest" ] || return 0
+  python3 - "$biggest" <<'PY'
+import sys, os
+PACK = b"\x00\x00\x01\xba"
+path = sys.argv[1]
+size = os.path.getsize(path)
+packs = scrambled = 0
+try:
+    with open(path, "rb") as f:
+        for frac in (0.0, 0.35, 0.7):   # a clear leader must not mask a scrambled body
+            f.seek((int(size * frac) // 2048) * 2048)
+            for _ in range(6000):
+                s = f.read(2048)
+                if len(s) < 2048:
+                    break
+                if not s.startswith(PACK):
+                    continue
+                packs += 1
+                i = 14 + (s[13] & 0x07)
+                while i + 9 <= 2048:
+                    if s[i:i+3] != b"\x00\x00\x01":
+                        break
+                    sid = s[i+3]
+                    plen = (s[i+4] << 8) | s[i+5]
+                    if sid in (0xB9, 0xBA, 0xBB):
+                        break
+                    if 0xBD <= sid <= 0xEF and sid not in (0xBE, 0xBF):
+                        if (s[i+6] >> 4) & 0x03:
+                            scrambled += 1
+                    i += 6 + plen
+except Exception as e:
+    print(f"could not read {path}: {e}", file=sys.stderr)
+    sys.exit(2)
+if packs == 0:
+    print(f"no MPEG program-stream packs in {path}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(10 if scrambled else 0)
+PY
+  local rc=$?
+  case $rc in
+    0)  say "CSS check: clear"; return 0 ;;
+    10) die "disc is CSS-encrypted — this folder was copied without decryption.
+       Re-rip it from the disc with MakeMKV (which decrypts) instead of
+       copying VIDEO_TS in Finder."; return 4 ;;
+    *)  die "could not read VOB data to check encryption"; return 2 ;;
+  esac
+}
+
+# --------------------------------------------------------------- rip: makemkv
+
+rip_makemkv() {
+  local root="$1" dest="$2" rc produced
+  [ -x "$MAKEMKVCON" ] || { say "makemkvcon not found at $MAKEMKVCON"; return 1; }
+  say "trying MakeMKV..."
+  "$MAKEMKVCON" -r --noscan --cache=512 --minlength="$MINLENGTH" \
+      --progress=-same mkv "file:$root" all "$dest" 2>&1 \
+    | while IFS= read -r line; do
+        [ -n "$LOG" ] && printf '%s\n' "$line" >> "$LOG"
+        [ "$VERBOSE" = 1 ] && printf '%s\n' "$line" >&2
+      done
+  # makemkvcon exits 0 even when it bails, so judge it by what landed on disk
+  produced=$(find "$dest" -maxdepth 1 -name '*.mkv' -size +1M 2>/dev/null | wc -l | tr -d ' ')
+  [ "$produced" -gt 0 ] && return 0
+  say "MakeMKV produced nothing usable"
+  return 1
+}
+
+# ---------------------------------------------------------------- rip: ffmpeg
+
+# Sum the per-VOB durations of one titleset (fast; ffprobe reads each tail).
+titleset_seconds() {
+  local vts="$1" ts="$2" total=0 d
+  for v in "$vts"/VTS_${ts}_[1-9].VOB; do
+    [ -f "$v" ] || continue
+    d="$("$FFPROBE" -v error -show_entries format=duration -of csv=p=0 "$v" 2>/dev/null)"
+    case "$d" in ''|N/A) d=0 ;; esac
+    total="$(awk -v a="$total" -v b="$d" 'BEGIN{printf "%.0f", a+b}')"
+  done
+  printf '%s\n' "$total"
+}
+
+rip_ffmpeg() {
+  local vts="$1" dest="$2" name="$3" made=0 skipped=0
+  [ -x "$FFMPEG" ] || { die "ffmpeg not found"; return 1; }
+  say "falling back to ffmpeg VOB remux..."
+
+  local sets
+  sets="$(ls "$vts" 2>/dev/null | sed -n 's/^VTS_\([0-9][0-9]\)_[1-9]\.VOB$/\1/p' | sort -u)"
+  [ -n "$sets" ] || { die "no titlesets found"; return 1; }
+
+  for ts in $sets; do
+    local secs; secs="$(titleset_seconds "$vts" "$ts")"
+    if [ "$secs" -lt "$MINLENGTH" ]; then
+      say "  titleset $ts: ${secs}s — under --minlength=$MINLENGTH, skipping"
+      skipped=$((skipped+1))
+      continue
+    fi
+    # VOBs are designed to be byte-concatenated, so the concat: protocol is right
+    local list=""
+    for v in "$vts"/VTS_${ts}_[1-9].VOB; do
+      [ -f "$v" ] || continue
+      [ -n "$list" ] && list="$list|"
+      list="$list$v"
+    done
+    local out="$dest/${name} - VTS_${ts}.mkv"
+    say "  titleset $ts: ${secs}s -> $(basename "$out")"
+    [ "$DRYRUN" = 1 ] && { made=$((made+1)); continue; }
+    if "$FFMPEG" -y -v error -fflags +genpts -probesize 200M -analyzeduration 200M \
+         -i "concat:$list" \
+         -map 0:v -map 0:a "-map" "0:s?" -c copy \
+         -avoid_negative_ts make_zero \
+         -metadata title="$name" "$out" 2>>"${LOG:-/dev/null}"; then
+      made=$((made+1))
+    else
+      die "ffmpeg failed on titleset $ts"
+      rm -f "$out"
+    fi
+  done
+  [ "$made" -gt 0 ] && return 0
+  # Nothing came out. Say which of the two reasons it was: a disc of menus and
+  # trailers is a different problem from a disc we could not read.
+  [ "$skipped" -gt 0 ] && return 7
+  return 1
+}
+
+# ------------------------------------------------------------------- doctor
+
+# Everything this tool needs, checked up front so a two-hour rip does not die
+# at the muxing step. Exits nonzero if anything required is missing.
+run_check() {
+  local missing=0 v
+  printf 'videots2mkv %s — environment check\n\n' "$VERSION"
+
+  printf 'required\n'
+  if [ -x "$FFMPEG" ] || command -v "$FFMPEG" >/dev/null 2>&1; then
+    v="$("$FFMPEG" -version 2>/dev/null | head -1 | cut -d' ' -f3)"
+    printf '  ok    ffmpeg %-10s %s\n' "$v" "$FFMPEG"
+  else
+    printf '  MISS  ffmpeg — brew install ffmpeg\n'; missing=1
+  fi
+
+  if [ -x "$FFPROBE" ] || command -v "$FFPROBE" >/dev/null 2>&1; then
+    printf '  ok    ffprobe %-9s %s\n' "$("$FFPROBE" -version 2>/dev/null | head -1 | cut -d' ' -f3)" "$FFPROBE"
+  else
+    printf '  MISS  ffprobe — ships with ffmpeg\n'; missing=1
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    printf '  ok    python3 %-9s %s\n' "$(python3 -V 2>&1 | cut -d' ' -f2)" "$(command -v python3)"
+  else
+    printf '  MISS  python3 — xcode-select --install\n'; missing=1
+  fi
+
+  # A working ffmpeg binary is not enough; it has to have the right pieces
+  # compiled in. Minimal builds ship without the Matroska muxer.
+  if "$FFMPEG" -hide_banner -demuxers 2>/dev/null | grep -qE '^ *D +mpeg +'; then
+    printf '  ok    MPEG-PS demuxer (reads VOB)\n'
+  else
+    printf '  MISS  MPEG-PS demuxer — your ffmpeg cannot read VOB files\n'; missing=1
+  fi
+  if "$FFMPEG" -hide_banner -muxers 2>/dev/null | grep -qE '^ *E +matroska'; then
+    printf '  ok    Matroska muxer (writes MKV)\n'
+  else
+    printf '  MISS  Matroska muxer — your ffmpeg cannot write MKV\n'; missing=1
+  fi
+
+  printf '\noptional\n'
+  if [ -x "$MAKEMKVCON" ]; then
+    v="$("$MAKEMKVCON" -r --noscan info disc:9999 2>/dev/null | sed -n 's/.*MakeMKV \(v[0-9.]*\).*/\1/p' | head -1)"
+    printf '  ok    MakeMKV %-9s %s\n' "${v:-installed}" "$MAKEMKVCON"
+  else
+    printf '  --    MakeMKV not installed (https://makemkv.com)\n'
+    printf '        Without it every disc uses the ffmpeg fallback: still\n'
+    printf '        playable, but no per-episode splitting.\n'
+  fi
+  command -v osascript >/dev/null 2>&1 \
+    && printf '  ok    osascript (desktop notifications)\n' \
+    || printf '  --    osascript missing; notifications disabled\n'
+
+  printf '\n'
+  if [ "$missing" != 0 ]; then
+    printf 'Missing required dependencies. Install them and re-run --check.\n'
+    return 1
+  fi
+  printf 'All required dependencies present.\n'
+  return 0
+}
+
+# ------------------------------------------------------------------- one disc
+
+process() {
+  local input="$1" pair root vts name dest rc
+
+  pair="$(resolve_dvd "$input")" || return $?
+  root="${pair%%|*}"; vts="${pair##*|}"
+  name="$(basename "$root")"
+  [ "$name" = "/" ] && name="DVD"
+
+  info "==> $name"
+  check_complete "$vts" || return 3
+  check_encrypted "$vts" || return $?
+
+  dest="${OUTDIR:-$(dirname "$root")}"
+  mkdir -p "$dest" 2>/dev/null || { die "cannot write to $dest"; return 1; }
+
+  # Rip into a staging dir so a half-finished run never leaves junk beside the movie.
+  local stage="$dest/.$name.videots2mkv.$$"
+  if [ "$DRYRUN" = 1 ]; then
+    info "    would write MKVs to: $dest"
+    if [ "$METHOD" != ffmpeg ] && [ -x "$MAKEMKVCON" ]; then
+      info "    method: makemkv (fallback ffmpeg)"
+    else
+      info "    method: ffmpeg"
+      rip_ffmpeg "$vts" "$dest" "$name"
+    fi
+    return 0
+  fi
+  mkdir -p "$stage" || { die "cannot create staging dir"; return 1; }
+
+  rc=1
+  if [ "$METHOD" = auto ] || [ "$METHOD" = makemkv ]; then
+    rip_makemkv "$root" "$stage" && rc=0
+  fi
+  if [ "$rc" != 0 ] && { [ "$METHOD" = auto ] || [ "$METHOD" = ffmpeg ]; }; then
+    rip_ffmpeg "$vts" "$stage" "$name"; rc=$?
+  fi
+  if [ "$rc" = 7 ]; then
+    rm -rf "$stage"
+    die "nothing on $name is longer than --minlength=${MINLENGTH}s.
+       If this disc is all menus and trailers that is correct; otherwise
+       lower it, e.g. --minlength 30."
+    notify "Nothing to rip" "$name: no title over ${MINLENGTH}s"
+    return 7
+  fi
+  if [ "$rc" != 0 ]; then
+    rm -rf "$stage"
+    die "could not rip $name with any available method"
+    notify "DVD rip failed" "$name"
+    return 5
+  fi
+
+  # Name the results: one title -> "<Name>.mkv"; several -> "<Name>/" of them.
+  local -a made
+  while IFS= read -r f; do made+=("$f"); done < <(find "$stage" -maxdepth 1 -name '*.mkv' | sort)
+
+  if [ "${#made[@]}" -eq 1 ]; then
+    local final="$dest/$name.mkv"
+    if [ -e "$final" ] && [ "$FORCE" != 1 ]; then
+      die "$final already exists (use --force)"; rm -rf "$stage"; return 6
+    fi
+    mv -f "${made[0]}" "$final"
+    info "    -> $final"
+  else
+    local finaldir="$dest/$name"
+    if [ -e "$finaldir" ] && [ "$FORCE" != 1 ] && [ "$finaldir" != "$root" ]; then
+      die "$finaldir already exists (use --force)"; rm -rf "$stage"; return 6
+    fi
+    mkdir -p "$finaldir"
+    local n=1
+    for f in "${made[@]}"; do
+      mv -f "$f" "$finaldir/$(printf '%s - %02d.mkv' "$name" "$n")"
+      n=$((n+1))
+    done
+    info "    -> $finaldir/ (${#made[@]} titles)"
+  fi
+  rm -rf "$stage"
+  notify "DVD rip finished" "$name (${#made[@]} title(s))"
+  return 0
+}
+
+# ---------------------------------------------------------------------- main
+
+ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --minlength) MINLENGTH="$2"; shift 2 ;;
+    --outdir)    OUTDIR="$2";    shift 2 ;;
+    --method)    METHOD="$2";    shift 2 ;;
+    --log)       LOG="$2";       shift 2 ;;
+    --force)     FORCE=1;   shift ;;
+    --dry-run)   DRYRUN=1;  shift ;;
+    --no-notify) NOTIFY=0;  shift ;;
+    -v|--verbose) VERBOSE=1; shift ;;
+    -h|--help)   usage; exit 0 ;;
+    --version)   printf 'videots2mkv %s\n' "$VERSION"; exit 0 ;;
+    --check)     CHECK=1; shift ;;
+    --) shift; while [ $# -gt 0 ]; do ARGS+=("$1"); shift; done ;;
+    -*) die "unknown option: $1"; usage; exit 1 ;;
+    *)  ARGS+=("$1"); shift ;;
+  esac
+done
+
+[ "$CHECK" = 1 ] && { run_check; exit $?; }
+[ "${#ARGS[@]}" -gt 0 ] || { usage; exit 1; }
+case "$METHOD" in auto|makemkv|ffmpeg) ;; *) die "--method must be auto|makemkv|ffmpeg"; exit 1 ;; esac
+
+worst=0
+for d in "${ARGS[@]}"; do
+  rc=0
+  process "$d" || rc=$?
+  [ "$rc" = 0 ] && continue
+  worst=$rc
+  # 5 and 7 already notified from inside process(); the rest had no voice.
+  case $rc in
+    2) notify "Not a DVD folder"   "$(basename "$d"): no usable VIDEO_TS" ;;
+    3) notify "Still copying"      "$(basename "$d"): let the copy finish, then retry" ;;
+    4) notify "Disc is encrypted"  "$(basename "$d"): re-rip from the disc with MakeMKV" ;;
+    6) notify "Output exists"      "$(basename "$d"): already converted" ;;
+  esac
+done
+exit $worst

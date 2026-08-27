@@ -1,0 +1,412 @@
+#!/bin/bash
+# Smoke tests for videots2mkv.
+#
+# Fixtures are synthesised with ffmpeg (real DVD-compliant MPEG-2 program
+# streams), so the suite is fast, hermetic, and safe to run repeatedly.
+# The CSS fixture is a real VOB with the PES scrambling bits flipped on.
+#
+#   videots2mkv-smoke            # fast tests (~1 min)
+#   videots2mkv-smoke --real DIR # additionally run against a real VIDEO_TS
+
+set -u
+
+SUT="${SUT:-$HOME/bin/videots2mkv}"
+FFMPEG="${FFMPEG:-$(command -v ffmpeg)}"
+FFPROBE="${FFPROBE:-$(command -v ffprobe)}"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/videots2mkv-smoke.XXXXXX")"
+REAL=""
+PASS=0; FAIL=0; SKIP=0
+
+trap 'rm -rf "$TMP"' EXIT
+
+red()   { printf '\033[31m%s\033[0m\n' "$*"; }
+green() { printf '\033[32m%s\033[0m\n' "$*"; }
+grey()  { printf '\033[90m%s\033[0m\n' "$*"; }
+
+ok()   { PASS=$((PASS+1)); green "  PASS  $1"; }
+no()   { FAIL=$((FAIL+1)); red   "  FAIL  $1"; [ -n "${2:-}" ] && printf '        %s\n' "$2"; }
+skip() { SKIP=$((SKIP+1)); grey  "  SKIP  $1 ($2)"; }
+
+# assert_exit <expected> <label> -- <cmd...>
+assert_exit() {
+  local want="$1" label="$2"; shift 3
+  local out rc
+  out="$("$@" 2>&1)"; rc=$?
+  if [ "$rc" = "$want" ]; then ok "$label"
+  else no "$label" "expected exit $want, got $rc — ${out##*$'\n'}"; fi
+}
+
+# ------------------------------------------------------------------ fixtures
+
+# make_vob <path> <seconds>
+make_vob() {
+  "$FFMPEG" -y -v error \
+    -f lavfi -i "testsrc=size=352x288:rate=25:duration=$2" \
+    -f lavfi -i "sine=frequency=440:duration=$2" \
+    -target pal-dvd -shortest "$1" 2>/dev/null
+}
+
+# make_dvd <root> <titleset:seconds> ...   e.g. make_dvd /x/Movie 01:6 02:3
+make_dvd() {
+  local root="$1"; shift
+  mkdir -p "$root/VIDEO_TS"
+  for spec in "$@"; do
+    make_vob "$root/VIDEO_TS/VTS_${spec%%:*}_1.VOB" "${spec##*:}"
+    : > "$root/VIDEO_TS/VTS_${spec%%:*}_0.IFO"
+  done
+  : > "$root/VIDEO_TS/VIDEO_TS.IFO"
+}
+
+# Turn a clear VOB into a CSS-scrambled one: walk the packs and set
+# PES_scrambling_control (bits 5-4 of PES header byte 6) on every PES packet.
+scramble() {
+  python3 - "$1" "$2" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+data = bytearray(open(src, "rb").read())
+n = 0
+for off in range(0, len(data) - 2048 + 1, 2048):
+    s = data[off:off+2048]
+    if not s.startswith(b"\x00\x00\x01\xba"):
+        continue
+    i = 14 + (s[13] & 0x07)
+    while i + 9 <= 2048:
+        if s[i:i+3] != b"\x00\x00\x01":
+            break
+        sid = s[i+3]
+        plen = (s[i+4] << 8) | s[i+5]
+        if sid in (0xB9, 0xBA, 0xBB):
+            break
+        if 0xBD <= sid <= 0xEF and sid not in (0xBE, 0xBF):
+            data[off+i+6] = (data[off+i+6] & 0xCF) | 0x10   # scrambling_control=01
+            n += 1
+        i += 6 + plen
+open(dst, "wb").write(data)
+print(f"scrambled {n} PES packets", file=sys.stderr)
+PY
+}
+
+# ---------------------------------------------------------------------- args
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --real) REAL="$2"; shift 2 ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    *) echo "unknown arg: $1" >&2; exit 1 ;;
+  esac
+done
+
+[ -x "$SUT" ] || { red "system under test not executable: $SUT"; exit 1; }
+[ -n "$FFMPEG" ] || { red "ffmpeg required to build fixtures"; exit 1; }
+
+# Fixtures are seconds long, not minutes, so drop the length floor for the
+# general-purpose runner. Tests that exercise --minlength set their own.
+RUN=("$SUT" --no-notify --method ffmpeg --minlength 1)
+
+echo
+echo "videots2mkv smoke tests"
+echo "  sut: $SUT"
+echo "  tmp: $TMP"
+
+# ============================================================ input handling
+echo
+echo "input handling"
+
+assert_exit 1 "no arguments is a usage error" -- "$SUT"
+assert_exit 1 "unknown option is a usage error" -- "$SUT" --bogus /tmp
+assert_exit 2 "missing directory is rejected" -- "${RUN[@]}" "$TMP/nope"
+
+mkdir -p "$TMP/empty"
+assert_exit 2 "folder with no VIDEO_TS is rejected" -- "${RUN[@]}" "$TMP/empty"
+
+mkdir -p "$TMP/hollow/VIDEO_TS"
+: > "$TMP/hollow/VIDEO_TS/VIDEO_TS.IFO"
+assert_exit 2 "VIDEO_TS with no titleset VOBs is rejected" -- "${RUN[@]}" "$TMP/hollow"
+
+# Path resolution: parent, the VIDEO_TS dir itself, and a trailing slash all work.
+make_dvd "$TMP/Parent Test" 01:6
+assert_exit 0 "accepts the folder containing VIDEO_TS" \
+  -- "${RUN[@]}" --outdir "$TMP/out-parent" "$TMP/Parent Test"
+assert_exit 0 "accepts the VIDEO_TS folder itself" \
+  -- "${RUN[@]}" --outdir "$TMP/out-vts" "$TMP/Parent Test/VIDEO_TS"
+assert_exit 0 "accepts a trailing slash" \
+  -- "${RUN[@]}" --outdir "$TMP/out-slash" "$TMP/Parent Test/"
+
+if [ -f "$TMP/out-parent/Parent Test.mkv" ]; then
+  ok "spaces in the folder name survive to the output name"
+else
+  no "spaces in the folder name survive to the output name" \
+     "expected '$TMP/out-parent/Parent Test.mkv'"
+fi
+
+# ========================================================= incomplete copies
+echo
+echo "incomplete copies"
+
+# Simulate a copy in flight: hold the finished VOB aside and dribble it back
+# in, the way Finder extends the file while it writes.
+make_dvd "$TMP/Copying" 01:6
+FULL="$TMP/Copying/VIDEO_TS/VTS_01_1.VOB"
+cp "$FULL" "$TMP/full.vob"
+FULLSZ=$(stat -f '%z' "$TMP/full.vob")
+: > "$FULL"
+( for frac in 2 4 6 8; do
+    dd if="$TMP/full.vob" of="$FULL" bs=$((FULLSZ / 10)) count=$frac 2>/dev/null
+    sleep 0.7
+  done ) &
+GROWER=$!
+assert_exit 3 "a folder still being written is refused" -- "${RUN[@]}" "$TMP/Copying"
+wait $GROWER 2>/dev/null
+cp "$TMP/full.vob" "$FULL"          # the copy completes
+
+assert_exit 0 "the same folder is accepted once the copy settles" \
+  -- "${RUN[@]}" --outdir "$TMP/out-settled" "$TMP/Copying"
+if [ -f "$TMP/out-settled/Copying.mkv" ]; then
+  ok "the settled folder produced its MKV"
+else
+  no "the settled folder produced its MKV"
+fi
+
+# ================================================================ encryption
+echo
+echo "encryption"
+
+make_dvd "$TMP/Encrypted" 01:6
+scramble "$TMP/Encrypted/VIDEO_TS/VTS_01_1.VOB" "$TMP/scrambled.vob" 2>/dev/null
+cp "$TMP/scrambled.vob" "$TMP/Encrypted/VIDEO_TS/VTS_01_1.VOB"
+assert_exit 4 "a CSS-scrambled folder errors out instead of ripping" \
+  -- "${RUN[@]}" "$TMP/Encrypted"
+
+out="$("${RUN[@]}" "$TMP/Encrypted" 2>&1)"
+case "$out" in
+  *encrypt*|*CSS*) ok "the encryption error explains what to do" ;;
+  *) no "the encryption error explains what to do" "got: $out" ;;
+esac
+
+if find "$TMP/Encrypted" -name '*.mkv' | grep -q .; then
+  no "no partial MKV is left behind for an encrypted disc"
+else
+  ok "no partial MKV is left behind for an encrypted disc"
+fi
+
+# A disc that is merely scrambled in its middle must still be caught.
+make_dvd "$TMP/PartlyEnc" 01:8
+python3 - "$TMP/PartlyEnc/VIDEO_TS/VTS_01_1.VOB" "$TMP/scrambled.vob" <<'PY' 2>/dev/null
+import sys
+tgt, scr = sys.argv[1], sys.argv[2]
+d = bytearray(open(tgt, "rb").read())
+s = open(scr, "rb").read()
+half = (len(d) // 2 // 2048) * 2048          # leave a clean leader
+d[half:half+len(s)] = s[:len(d)-half]
+open(tgt, "wb").write(d)
+PY
+assert_exit 4 "scrambling that starts mid-file is still caught" \
+  -- "${RUN[@]}" "$TMP/PartlyEnc"
+
+make_dvd "$TMP/Clear" 01:6
+assert_exit 0 "a clear disc is not falsely flagged as encrypted" \
+  -- "${RUN[@]}" --outdir "$TMP/out-clear" "$TMP/Clear"
+
+# ================================================================== ripping
+echo
+echo "ripping and output"
+
+mkv="$TMP/out-clear/Clear.mkv"
+if [ -f "$mkv" ]; then
+  ok "a single-title disc becomes <Name>.mkv"
+  fmt="$("$FFPROBE" -v error -show_entries format=format_name -of default=nk=1:nw=1 "$mkv" 2>/dev/null)"
+  case "$fmt" in
+    *matroska*) ok "the output really is a Matroska file" ;;
+    *) no "the output really is a Matroska file" "ffprobe says format is '$fmt'" ;;
+  esac
+  dur="$("$FFPROBE" -v error -show_entries format=duration -of csv=p=0 "$mkv" 2>/dev/null)"
+  if awk -v d="${dur:-0}" 'BEGIN{exit !(d > 4 && d < 9)}'; then
+    ok "the output duration matches the source (~6s, got ${dur}s)"
+  else
+    no "the output duration matches the source" "got ${dur}s, expected ~6s"
+  fi
+  if "$FFMPEG" -v error -xerror -i "$mkv" -f null - 2>"$TMP/decode.log" && [ ! -s "$TMP/decode.log" ]; then
+    ok "the output decodes end to end without errors"
+  else
+    no "the output decodes end to end without errors" "$(head -2 "$TMP/decode.log")"
+  fi
+  if "$FFPROBE" -v error -select_streams a -show_entries stream=index -of csv=p=0 "$mkv" 2>/dev/null | grep -q .; then
+    ok "audio survives the remux"
+  else
+    no "audio survives the remux"
+  fi
+else
+  no "a single-title disc becomes <Name>.mkv" "no file at $mkv"
+fi
+
+# Multiple titlesets -> a folder of numbered files.
+make_dvd "$TMP/Series" 01:6 02:6
+"${RUN[@]}" --outdir "$TMP/out-series" "$TMP/Series" >/dev/null 2>&1
+n=$(find "$TMP/out-series/Series" -name '*.mkv' 2>/dev/null | wc -l | tr -d ' ')
+if [ "$n" = 2 ]; then
+  ok "a multi-title disc becomes a folder of numbered MKVs"
+else
+  no "a multi-title disc becomes a folder of numbered MKVs" "found $n mkv(s)"
+fi
+
+# A disc of nothing but menus must report the length floor, not a rip failure.
+make_dvd "$TMP/AllShort" 01:3 02:3
+assert_exit 7 "a disc with no title over --minlength reports that specifically" \
+  -- "$SUT" --no-notify --method ffmpeg --minlength 60 "$TMP/AllShort"
+out="$("$SUT" --no-notify --method ffmpeg --minlength 60 "$TMP/AllShort" 2>&1)"
+case "$out" in
+  *minlength*) ok "the too-short error names --minlength" ;;
+  *) no "the too-short error names --minlength" "got: $out" ;;
+esac
+
+# --minlength drops the short titleset, which drops us back to single-file naming.
+make_dvd "$TMP/Extras" 01:8 02:2
+"${RUN[@]}" --minlength 5 --outdir "$TMP/out-extras" "$TMP/Extras" >/dev/null 2>&1
+if [ -f "$TMP/out-extras/Extras.mkv" ]; then
+  ok "--minlength skips short titlesets such as menus"
+else
+  no "--minlength skips short titlesets such as menus" \
+     "got: $(find "$TMP/out-extras" -name '*.mkv' 2>/dev/null | tr '\n' ' ')"
+fi
+
+# ============================================================== overwriting
+echo
+echo "overwriting"
+
+assert_exit 6 "an existing output is not clobbered" \
+  -- "${RUN[@]}" --outdir "$TMP/out-clear" "$TMP/Clear"
+
+before="$(stat -f '%m' "$TMP/out-clear/Clear.mkv")"
+sleep 1
+assert_exit 0 "--force overwrites the existing output" \
+  -- "${RUN[@]}" --force --outdir "$TMP/out-clear" "$TMP/Clear"
+after="$(stat -f '%m' "$TMP/out-clear/Clear.mkv")"
+if [ "$before" != "$after" ]; then
+  ok "--force actually rewrote the file"
+else
+  no "--force actually rewrote the file" "mtime unchanged"
+fi
+
+if find "$TMP/out-clear" -name '.*videots2mkv*' | grep -q .; then
+  no "no staging directory is left behind"
+else
+  ok "no staging directory is left behind"
+fi
+
+# ============================================================ misc behaviour
+echo
+echo "options and batching"
+
+assert_exit 0 "--dry-run reports without writing" \
+  -- "${RUN[@]}" --dry-run --outdir "$TMP/out-dry" "$TMP/Clear"
+if find "$TMP/out-dry" -name '*.mkv' 2>/dev/null | grep -q .; then
+  no "--dry-run leaves no files"
+else
+  ok "--dry-run leaves no files"
+fi
+
+assert_exit 1 "an invalid --method is rejected" -- "$SUT" --method wombat "$TMP/Clear"
+
+# Batch: one bad folder must not stop the good one, and must set a nonzero exit.
+make_dvd "$TMP/Good" 01:6
+rc=0; "${RUN[@]}" --outdir "$TMP/out-batch" "$TMP/nope" "$TMP/Good" >/dev/null 2>&1 || rc=$?
+if [ -f "$TMP/out-batch/Good.mkv" ] && [ "$rc" != 0 ]; then
+  ok "a bad folder in a batch does not stop the good ones (exit $rc)"
+else
+  no "a bad folder in a batch does not stop the good ones" "rc=$rc"
+fi
+
+# ========================================================== dependency check
+echo
+echo "dependency check"
+
+assert_exit 0 "--check passes in this environment" -- "$SUT" --check
+assert_exit 1 "--check fails when ffmpeg is missing" \
+  -- env FFMPEG=/nonexistent/ffmpeg FFPROBE=/nonexistent/ffprobe "$SUT" --check
+
+if "$SUT" --version 2>&1 | grep -qE '^videots2mkv [0-9]+\.[0-9]+\.[0-9]+$'; then
+  ok "--version prints a semantic version"
+else
+  no "--version prints a semantic version" "got: $("$SUT" --version 2>&1)"
+fi
+
+# The tool must never reach the network. Look for actual invocations, not
+# URLs that merely appear in help text.
+netcalls="$(grep -nE '(^|[;&|(]|[[:space:]])(curl|wget|nc|ftp|telnet|ssh|scp|openssl)[[:space:]]|/dev/tcp' "$SUT" \
+            | grep -vE "^[0-9]+: *#" | grep -vE 'printf|echo')"
+if [ -n "$netcalls" ]; then
+  no "the converter makes no network calls" "$netcalls"
+else
+  ok "the converter makes no network calls"
+fi
+
+# ============================================================ makemkv wiring
+echo
+echo "makemkv integration"
+
+MMK="${MAKEMKVCON:-/Applications/MakeMKV.app/Contents/MacOS/makemkvcon}"
+if [ -x "$MMK" ]; then
+  ok "makemkvcon is present at $MMK"
+  # A synthetic VIDEO_TS has no real IFOs, so MakeMKV must refuse it and the
+  # script must fall through to ffmpeg. This is the fallback chain under test.
+  assert_exit 0 "auto mode falls back to ffmpeg when MakeMKV refuses the disc" \
+    -- "$SUT" --no-notify --method auto --minlength 1 --outdir "$TMP/out-auto" "$TMP/Clear"
+  if [ -f "$TMP/out-auto/Clear.mkv" ]; then
+    ok "the fallback still produced a playable file"
+  else
+    no "the fallback still produced a playable file"
+  fi
+else
+  skip "makemkvcon is present" "not installed at $MMK"
+  skip "auto mode falls back to ffmpeg" "makemkvcon missing"
+fi
+
+# ================================================================ real disc
+if [ -n "$REAL" ]; then
+  echo
+  echo "real disc: $REAL"
+  if [ -d "$REAL" ]; then
+    assert_exit 0 "--dry-run succeeds on the real folder" \
+      -- "$SUT" --no-notify --dry-run --minlength 1 "$REAL"
+
+    # Stream parity: remux a slice with the tool's own flags and check that
+    # every video, audio and subtitle track on the disc survives. On a disc
+    # with subtitles this is what proves they are carried through.
+    vts="$REAL"; [ -d "$REAL/VIDEO_TS" ] && vts="$REAL/VIDEO_TS"
+    ts="$(ls "$vts" | sed -n 's/^VTS_\([0-9][0-9]\)_[1-9]\.VOB$/\1/p' | sort -u | head -1)"
+    if [ -n "$ts" ]; then
+      list=""
+      for v in "$vts"/VTS_${ts}_[1-9].VOB; do
+        [ -f "$v" ] || continue
+        [ -n "$list" ] && list="$list|"
+        list="$list$v"
+      done
+      count() { "$FFPROBE" -v error -probesize 200M -analyzeduration 200M \
+                  -select_streams "$1" -show_entries stream=index -of csv=p=0 "$2" 2>/dev/null | grep -c .; }
+      "$FFMPEG" -y -v error -fflags +genpts -probesize 200M -analyzeduration 200M \
+        -i "concat:$list" -t 30 -map 0:v -map 0:a "-map" "0:s?" -c copy \
+        -avoid_negative_ts make_zero "$TMP/real.mkv" 2>/dev/null
+      for kind in v a s; do
+        src="$(count "$kind" "concat:$list")"; out="$(count "$kind" "$TMP/real.mkv")"
+        label="$(case $kind in v) echo video ;; a) echo audio ;; s) echo subtitle ;; esac)"
+        if [ "$src" = "$out" ]; then
+          ok "all $label tracks survive the remux ($src)"
+        else
+          no "all $label tracks survive the remux" "disc has $src, output has $out"
+        fi
+      done
+    else
+      skip "stream parity" "no titleset found in $vts"
+    fi
+  else
+    skip "real disc checks" "$REAL is not a directory"
+  fi
+fi
+
+# ==================================================================== report
+echo
+echo "-----------------------------------------"
+printf '  %d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
+echo "-----------------------------------------"
+echo
+[ "$FAIL" = 0 ] || exit 1
